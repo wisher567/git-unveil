@@ -71,7 +71,11 @@ runs:
 
         if [ "$CACHE_HIT" != "true" ] || [ ! -f "$HOME/.local/bin/${BIN_NAME}" ]; then
           curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ASSET}" -o "${DL_DIR}/${ASSET}"
-          echo "${EXPECTED_HASH}  ${DL_DIR}/${ASSET}" | sha256sum -c -
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED_HASH}  ${DL_DIR}/${ASSET}" | sha256sum -c -
+          else
+            echo "${EXPECTED_HASH}  ${DL_DIR}/${ASSET}" | shasum -a 256 -c -
+          fi
           if [ "$TARGET_EXT" = "zip" ]; then
             unzip -o -j "${DL_DIR}/${ASSET}" "${BIN_NAME}" -d ~/.local/bin
           else
