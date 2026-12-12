@@ -5,6 +5,8 @@ edition = "2021"
 rust-version = "1.80"
 description = "Single-binary semantic git diff and PR summary engine for SQLite, Excel, and Parquet (plus optional DOCX, PDF, archive, and image metadata codecs)"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/wisher567/git-unveil"
+homepage = "https://github.com/wisher567/git-unveil"
 keywords = ["git", "diff", "textconv", "binary", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 

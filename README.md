@@ -118,7 +118,7 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true # Required if your repo tracks binary files in Git LFS
-      - uses: YOUR_USERNAME/git-unveil@v0.1.0
+      - uses: wisher567/git-unveil@v0.1.0
 ```
 
 **Action Caveats:**
