@@ -1,0 +1,198 @@
+name: "git-unveil Binary Diff Summary"
+description: "Generate deterministic semantic diffs for SQLite, Excel, Parquet, and optional binary formats on Pull Requests"
+branding:
+  icon: "eye"
+  color: "orange"
+
+inputs:
+  version:
+    description: "git-unveil release tag to download (or 'local' to build from source; never use 'local' with untrusted pull_request_target checkouts)"
+    required: false
+    default: "v0.1.0"
+  max-rows:
+    description: "Maximum rows extracted per spreadsheet/table/parquet file"
+    required: false
+    default: "200"
+  github-token:
+    description: "GitHub token with pull-requests: write permission for posting PR comments (note: fork PRs have read-only tokens; summary is always written to GITHUB_STEP_SUMMARY)"
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve platform target
+      id: target
+      shell: bash
+      env:
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
+      run: |
+        case "${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}" in
+          Linux-X64)   echo "triple=x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT"; echo "ext=tar.gz" >> "$GITHUB_OUTPUT"; echo "bin=git-unveil" >> "$GITHUB_OUTPUT" ;;
+          macOS-X64)   echo "triple=x86_64-apple-darwin" >> "$GITHUB_OUTPUT"; echo "ext=tar.gz" >> "$GITHUB_OUTPUT"; echo "bin=git-unveil" >> "$GITHUB_OUTPUT" ;;
+          macOS-ARM64) echo "triple=aarch64-apple-darwin" >> "$GITHUB_OUTPUT"; echo "ext=tar.gz" >> "$GITHUB_OUTPUT"; echo "bin=git-unveil" >> "$GITHUB_OUTPUT" ;;
+          Windows-X64) echo "triple=x86_64-pc-windows-msvc" >> "$GITHUB_OUTPUT"; echo "ext=zip" >> "$GITHUB_OUTPUT"; echo "bin=git-unveil.exe" >> "$GITHUB_OUTPUT" ;;
+          *) echo "Unsupported runner: ${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}" >&2; exit 1 ;;
+        esac
+
+    - name: Restore cached git-unveil binary
+      id: cache
+      if: inputs.version != 'local'
+      uses: actions/cache@v4
+      with:
+        path: ~/.local/bin/git-unveil*
+        key: git-unveil-${{ inputs.version }}-${{ steps.target.outputs.triple }}
+
+    - name: Download and verify git-unveil binary
+      if: inputs.version != 'local'
+      shell: bash
+      env:
+        UNVEIL_VERSION: ${{ inputs.version }}
+        ACTION_REPO: ${{ github.action_repository }}
+        TARGET_TRIPLE: ${{ steps.target.outputs.triple }}
+        TARGET_EXT: ${{ steps.target.outputs.ext }}
+        BIN_NAME: ${{ steps.target.outputs.bin }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        mkdir -p ~/.local/bin
+        DL_DIR=$(mktemp -d)
+        trap 'rm -rf "$DL_DIR"' EXIT
+
+        ASSET="git-unveil-${UNVEIL_VERSION}-${TARGET_TRIPLE}.${TARGET_EXT}"
+        BASE_URL="https://github.com/${ACTION_REPO}/releases/download/${UNVEIL_VERSION}"
+        curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ASSET}.sha256" -o "${DL_DIR}/${ASSET}.sha256"
+        EXPECTED_HASH=$(awk '{print $1}' "${DL_DIR}/${ASSET}.sha256")
+        if [[ ! "$EXPECTED_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
+          echo "Invalid SHA-256 checksum format in release asset" >&2
+          exit 1
+        fi
+
+        if [ "$CACHE_HIT" != "true" ] || [ ! -f "$HOME/.local/bin/${BIN_NAME}" ]; then
+          curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ASSET}" -o "${DL_DIR}/${ASSET}"
+          echo "${EXPECTED_HASH}  ${DL_DIR}/${ASSET}" | sha256sum -c -
+          if [ "$TARGET_EXT" = "zip" ]; then
+            unzip -o -j "${DL_DIR}/${ASSET}" "${BIN_NAME}" -d ~/.local/bin
+          else
+            tar -xzf "${DL_DIR}/${ASSET}" -C ~/.local/bin "${BIN_NAME}"
+          fi
+          chmod +x "$HOME/.local/bin/${BIN_NAME}" || true
+        fi
+
+    - name: Build local binary (when version=local)
+      if: inputs.version == 'local'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BIN_NAME: ${{ steps.target.outputs.bin }}
+      run: |
+        set -euo pipefail
+        mkdir -p ~/.local/bin
+        cargo build --release --manifest-path "${ACTION_PATH}/Cargo.toml"
+        cp "${ACTION_PATH}/target/release/${BIN_NAME}" "$HOME/.local/bin/${BIN_NAME}"
+
+    - name: Generate semantic binary diff Markdown
+      id: diff
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        MAX_ROWS: ${{ inputs.max-rows }}
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        WORK_DIR=$(mktemp -d)
+        OUT="${RUNNER_TEMP}/git-unveil-pr-comment.md"
+        trap 'rm -rf "$WORK_DIR"' EXIT
+
+        printf '<!-- git-unveil:pr-comment -->\n## Binary & Structured File Diff (`git-unveil`)\n\n' > "$OUT"
+        COUNT=0
+
+        while IFS= read -r -d '' status; do
+          IFS= read -r -d '' path1
+          path2="$path1"
+          if [[ "$status" == R* || "$status" == C* ]]; then
+            IFS= read -r -d '' path2
+          fi
+
+          case "${path2,,}" in
+            *.xlsx|*.xlsm|*.xlsb|*.xls|*.ods|*.sqlite|*.sqlite3|*.db|*.parquet|*.pdf|*.docx|*.zip|*.tar|*.tar.gz|*.tgz|*.png|*.jpg|*.jpeg|*.gif|*.webp)
+              ;;
+            *)
+              continue
+              ;;
+          esac
+
+          EXT="${path2##*.}"
+          OLD_FILE="/dev/null"
+          NEW_FILE="/dev/null"
+          if [[ "$status" != "A" ]]; then
+            OLD_FILE="${WORK_DIR}/old_${COUNT}.${EXT}"
+            git show "${BASE_SHA}:${path1}" > "$OLD_FILE" 2>/dev/null || OLD_FILE="/dev/null"
+          fi
+          if [[ "$status" != "D" ]]; then
+            NEW_FILE="${WORK_DIR}/new_${COUNT}.${EXT}"
+            git show "${HEAD_SHA}:${path2}" > "$NEW_FILE" 2>/dev/null || NEW_FILE="/dev/null"
+          fi
+
+          git-unveil diff -- "$OLD_FILE" "$NEW_FILE" --format markdown --max-rows "$MAX_ROWS" >> "$OUT" || true
+          COUNT=$((COUNT + 1))
+        done < <(git diff --name-status -z "$BASE_SHA" "$HEAD_SHA")
+
+        if [ "$COUNT" -gt 0 ]; then
+          cat "$OUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+        echo "report_path=$OUT" >> "$GITHUB_OUTPUT"
+
+    - name: Upsert sticky PR comment (skipped gracefully on read-only fork tokens)
+      if: steps.diff.outputs.count != '0' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      env:
+        REPORT_PATH: ${{ steps.diff.outputs.report_path }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          let body = fs.readFileSync(process.env.REPORT_PATH, 'utf8');
+          if (body.length > 60000) {
+            const cut = body.lastIndexOf('</details>', 59700);
+            const end = cut > 0 ? cut + '</details>'.length : 59700;
+            body = body.slice(0, end) + '\n\n> _Additional file diffs omitted to fit GitHub PR comment size limit._\n';
+          }
+          const marker = '<!-- git-unveil:pr-comment -->';
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => c.user && c.user.type === 'Bot' && c.body && c.body.includes(marker)
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+          } catch (err) {
+            if (err.status === 403) {
+              core.notice(
+                'Skipping PR comment (read-only GITHUB_TOKEN, typical for fork PRs). Full diff was written to the workflow Job Summary.'
+              );
+              return;
+            }
+            throw err;
+          }
